@@ -6,7 +6,7 @@ mod undo;
 
 use listenook_core::{
     AiGenerationStatus, ContentMode, ExportOptions, Segment, TRANSLATION_LANGUAGES, TranslationStatus,
-    format::track_position, transcript::caption, transcript::export,
+    format::track_position, transcript::caption, transcript::export, transcript::local,
 };
 use nsh_base::theme;
 use nsh_core::{
@@ -1380,9 +1380,14 @@ fn subtitle(review: Review, hud: Signal<bool>) -> impl IntoElement {
             return None;
         }
         let position = review.position_ms.get();
-        words.with(|words| words.as_ref()?.partition_point(|(_, start, _)| *start <= position).checked_sub(1))
+        words.with(|words| local::word_at(words.as_deref()?, position))
     });
-    let line = computed(move || lines.with(|lines| lines.get(caption::line_of(lines, said.get())).cloned()));
+    // Keep the last line visible while no word is lit during a pause.
+    let line = computed(move || {
+        let position = review.position_ms.get();
+        let last = words.with(|words| local::last_started(words.as_deref()?, position));
+        lines.with(|lines| lines.get(caption::line_of(lines, last)).cloned())
+    });
     let translated = move || current().is_some_and(|segment| segment.has_translation());
     let shows_original = move || review.mode.get() != ContentMode::Translated || !translated();
     let shows_translation = move || review.mode.get() != ContentMode::Original && translated();

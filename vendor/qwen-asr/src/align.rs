@@ -9,10 +9,10 @@ use crate::tokenizer::QwenTokenizer;
 
 use std::time::Instant;
 
-// Reuse the same prompt structure as transcribe
-const PREFIX_HEAD: &[i32] = &[151644, 8948, 198];
-const PREFIX_TAIL: &[i32] = &[151645, 198, 151644, 872, 198, 151669];
-const SUFFIX_BASE: &[i32] = &[151670, 151645, 198, 151644, 77091, 198];
+// The forced aligner was trained on audio immediately followed by timestamped words.
+// A transcription chat template shifts the predicted times by several 80 ms bins.
+const AUDIO_START: i32 = 151669;
+const AUDIO_END: i32 = 151670;
 
 /// A single word (or character for CJK) with its aligned time span.
 ///
@@ -51,33 +51,25 @@ fn split_words(text: &str, language: &str) -> Vec<String> {
     }
 }
 
-/// Build the input token sequence for forced alignment.
-/// Interleaves <timestamp><timestamp> between words and appends at end.
-/// Returns (word_list, token_ids) where token_ids includes audio markers + text + timestamps.
+/// Return the original words and their spoken token IDs, each followed by two timestamps.
 fn encode_timestamp(text: &str, language: &str, tokenizer: &QwenTokenizer) -> Option<(Vec<String>, Vec<i32>)> {
-    let words = split_words(text, language);
-    if words.is_empty() {
-        return None;
-    }
-
-    // Build the text with interleaved timestamp tokens:
-    // word1 <ts><ts> word2 <ts><ts> ... wordN <ts><ts>
-    // But we tokenize each word separately and insert timestamp token IDs between them.
-    let mut token_ids: Vec<i32> = Vec::new();
-
-    for (i, word) in words.iter().enumerate() {
-        let word_tokens = tokenizer.encode(word)?;
-        token_ids.extend_from_slice(&word_tokens);
-        // Append <timestamp><timestamp> after each word (including the last)
-        token_ids.push(TOKEN_TIMESTAMP);
-        token_ids.push(TOKEN_TIMESTAMP);
-
-        if i == 0 && word_tokens.is_empty() {
-            return None; // First word must produce tokens
+    let mut words = Vec::new();
+    let mut token_ids = Vec::new();
+    for word in split_words(text, language) {
+        // Keep the original surface form for mapping back to the transcript.
+        let spoken: String = word.chars().filter(|c| c.is_alphanumeric() || *c == '\'').collect();
+        if !spoken.chars().any(char::is_alphanumeric) {
+            continue;
         }
+        let ids = tokenizer.encode(&spoken)?;
+        if ids.is_empty() {
+            return None;
+        }
+        words.push(word);
+        token_ids.extend(ids);
+        token_ids.extend([TOKEN_TIMESTAMP, TOKEN_TIMESTAMP]);
     }
-
-    Some((words, token_ids))
+    (!words.is_empty()).then_some((words, token_ids))
 }
 
 /// Find the longest increasing subsequence indices.
@@ -234,55 +226,19 @@ pub fn forced_align(ctx: &mut QwenCtx, samples: &[f32], text: &str, language: &s
         );
     }
 
-    // Step 3: Build input embeddings
-    // Structure: PREFIX_HEAD + PREFIX_TAIL + [encoder output] + SUFFIX_BASE + text_tokens
-    // (No prompt tokens or language forcing for alignment)
-    let prefix_len = PREFIX_HEAD.len() + PREFIX_TAIL.len();
-    let suffix_len = SUFFIX_BASE.len();
-    let total_seq = prefix_len + enc_seq_len + suffix_len + text_tokens.len();
-
+    // Step 3: <|audio_start|> [encoder output] <|audio_end|> word <timestamp> <timestamp> ...
+    let text_off = enc_seq_len + 2;
+    let total_seq = text_off + text_tokens.len();
     let mut input_embeds = vec![0.0f32; total_seq * dim];
     let tok_emb = ctx.model.decoder.tok_embeddings_bf16;
-
-    let mut off = 0;
-    for &tok in PREFIX_HEAD {
-        unsafe {
-            tok_embed_bf16_to_f32(&mut input_embeds[off * dim..(off + 1) * dim], tok_emb, tok, dim);
-        }
-        off += 1;
-    }
-    for &tok in PREFIX_TAIL {
-        unsafe {
-            tok_embed_bf16_to_f32(&mut input_embeds[off * dim..(off + 1) * dim], tok_emb, tok, dim);
-        }
-        off += 1;
-    }
-
-    // Encoder output
-    for i in 0..enc_seq_len {
-        input_embeds[(prefix_len + i) * dim..(prefix_len + i + 1) * dim]
-            .copy_from_slice(&enc_output[i * dim..(i + 1) * dim]);
-    }
-
-    // Suffix
-    let suffix_off = prefix_len + enc_seq_len;
-    for (i, &tok) in SUFFIX_BASE.iter().enumerate() {
-        unsafe {
-            tok_embed_bf16_to_f32(
-                &mut input_embeds[(suffix_off + i) * dim..(suffix_off + i + 1) * dim],
-                tok_emb,
-                tok,
-                dim,
-            );
-        }
-    }
-
-    // Text tokens (with interleaved <timestamp> tokens)
-    let text_off = suffix_off + suffix_len;
+    input_embeds[dim..(enc_seq_len + 1) * dim].copy_from_slice(&enc_output[..enc_seq_len * dim]);
+    let mut embed = |pos: usize, token: i32| unsafe {
+        tok_embed_bf16_to_f32(&mut input_embeds[pos * dim..(pos + 1) * dim], tok_emb, token, dim);
+    };
+    embed(0, AUDIO_START);
+    embed(enc_seq_len + 1, AUDIO_END);
     for (i, &tok) in text_tokens.iter().enumerate() {
-        unsafe {
-            tok_embed_bf16_to_f32(&mut input_embeds[(text_off + i) * dim..(text_off + i + 1) * dim], tok_emb, tok, dim);
-        }
+        embed(text_off + i, tok);
     }
 
     // Step 4: Single prefill pass → logits for all positions

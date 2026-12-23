@@ -224,10 +224,7 @@ fn sentence(review: Review, at: Position, speaker_dialog: Signal<Option<String>>
             return None;
         }
         let position = review.position_ms.get();
-        words.with(|words| {
-            let words = words.as_ref()?;
-            words.partition_point(|(_, start, _)| *start <= position).checked_sub(1)
-        })
+        words.with(|words| listenook_core::transcript::local::word_at(words.as_deref()?, position))
     });
     let hidden = move || review.blind() && id().is_none_or(|id| !review.unveiled(&id));
     let mode = move || review.mode.get();

@@ -26,20 +26,38 @@ async fn time_words(store: Store, id: &str, job: &Job, samples: Option<std::sync
         Some(samples) => Some(samples),
         None => local::prepare_audio(job).await.ok(),
     };
-    let record = match samples {
+    let (mut record, tokens) = match samples {
         Some(samples) => {
             let job_id = id.to_owned();
             let progress =
                 move |fraction| store.act(crate::state::Action::SetProgress(&job_id, "aligning", Some(fraction)));
-            let (record, tokens) = local::align(job, samples, progress).await;
-            if !tokens.is_empty() {
-                store.update_document(id, |document| listenook_core::transcript::local::take_aligned(document, tokens));
-            }
-            record
+            local::align(job, samples, progress).await
         }
-        None => serde_json::json!({"status": "failed", "warning_code": "alignment_source_missing"}),
+        None => (serde_json::json!({"status": "failed", "warning_code": "alignment_source_missing"}), Vec::new()),
     };
-    store.update_job(id, |job| job.apply(listenook_core::Change::EndAlignment(record)));
+    // Apply the timestamps and finish the job in one save. Translation may have
+    // continued in parallel, so merge into the current document, never the snapshot.
+    store.update_job(id, |current| {
+        if !tokens.is_empty() {
+            let same_source = current.source_path == job.source_path
+                && current.document().zip(job.document()).is_some_and(|(now, before)| {
+                    let boundaries = |s: &listenook_core::Segment| (s.start_ms, s.end_ms);
+                    now.segments.len() == before.segments.len()
+                        && now
+                            .segments
+                            .iter()
+                            .zip(&before.segments)
+                            .all(|(a, b)| a.id == b.id && a.text == b.text && boundaries(a) == boundaries(b))
+                });
+            if same_source {
+                let qwen = job.transcript_acquisition_mode == listenook_core::TranscriptAcquisitionMode::Qwen3Local;
+                current.edit_document(|doc| listenook_core::transcript::local::take_aligned(doc, tokens, qwen));
+            } else {
+                record = serde_json::json!({"status": "failed", "warning_code": "alignment_source_changed"});
+            }
+        }
+        current.apply(listenook_core::Change::EndAlignment(record));
+    });
 }
 
 /// Times the words of `id`'s transcript now, as asked from the Library.

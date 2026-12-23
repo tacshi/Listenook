@@ -5,6 +5,7 @@ use std::{
 
 use crate::pages::media::{MediaRef, media_ref};
 use listenook_core::activity::Kind;
+use listenook_core::transcript::local;
 use listenook_core::transcript::structure::{self, Edit};
 use listenook_core::{
     ContentMode, Document, Job, RepeatSpan, Segment, playback, playback::Loudness, transcript::dictation,
@@ -885,7 +886,8 @@ impl Review {
 
     pub(super) fn words(&self, index: usize) -> Option<Vec<(SharedString, i64, i64)>> {
         self.job.with(|job| {
-            let document = job.as_ref()?.document()?;
+            let job = job.as_ref()?;
+            let document = job.document()?;
             let segment = document.segments.get(index)?;
             let words: Vec<_> = document
                 .tokens
@@ -901,13 +903,27 @@ impl Review {
                 .filter(|token| token.segment_id.as_deref() == Some(segment.id.as_str()))
                 .map(|token| (token.text.clone(), token.start_ms, token.end_ms))
                 .collect();
-            let shared = |spans: Vec<(String, i64, i64)>| {
-                spans.into_iter().map(|(text, start, end)| (text.into(), start, end)).collect()
+            let shared = |mut spans: Vec<(String, i64, i64)>| {
+                if job.transcript_acquisition_mode == listenook_core::TranscriptAcquisitionMode::Qwen3Local {
+                    let end = document
+                        .segments
+                        .get(index + 1)
+                        .map_or(segment.end_ms, |next| segment.end_ms.min(next.start_ms));
+                    if !local::fit_word_times(&mut spans, segment.start_ms, end) {
+                        return None;
+                    }
+                    if let Some(levels) = self.loudness.get() {
+                        for (_, start, end) in &mut spans {
+                            (*start, *end) = local::trim_silence(*start, *end, &levels);
+                        }
+                    }
+                }
+                Some(spans.into_iter().map(|(text, start, end)| (text.into(), start, end)).collect())
             };
-            if timed.len() > 1 {
-                return listenook_core::transcript::local::spans(&segment.text, &timed)
-                    .or_else(|| listenook_core::transcript::local::retimed(&segment.text, &timed))
-                    .map(shared);
+            if !timed.is_empty() {
+                return local::spans(&segment.text, &timed)
+                    .or_else(|| local::retimed(&segment.text, &timed))
+                    .and_then(shared);
             }
             if words.len() < 2 {
                 return None;
@@ -916,9 +932,9 @@ impl Review {
             let pieces: Vec<(String, i64, i64)> =
                 words.iter().map(|token| (token.text.clone(), token.start_ms, token.end_ms)).collect();
             if joined.trim() == segment.text.trim() {
-                Some(shared(listenook_core::transcript::local::whole_words(&pieces)))
+                shared(local::whole_words(&pieces))
             } else {
-                listenook_core::transcript::local::retimed(&segment.text, &pieces).map(shared)
+                local::retimed(&segment.text, &pieces).and_then(shared)
             }
         })
     }

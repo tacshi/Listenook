@@ -567,22 +567,14 @@ fn timed_words(
         .into_iter()
         .map(|word| Word { text: word.text, start_ms: word.start_ms as i64, end_ms: word.end_ms as i64 })
         .collect();
-    let position = |ms: i64| (ms.max(0) as usize * RATE / 1000).min(piece.len());
-    for index in 0..words.len() {
-        let (floor, bridge) = if index == 0 {
-            ((words[0].start_ms - 1500).max(0), RATE / 5)
-        } else {
-            (words[index - 1].end_ms, RATE / 20)
-        };
-        if index == 0 || words[index].start_ms > floor {
-            let onset = audio::speech_onset(piece, RATE, position(floor), position(words[index].start_ms), bridge);
-            words[index].start_ms = words[index].start_ms.min(milliseconds(onset).max(floor));
-        }
-    }
+    // The forced aligner sees the entire window. Searching backwards through
+    // continuous speech would pull onsets into the preceding word or speaker.
     let offset = milliseconds(from);
+    let levels = listenook_core::playback::Loudness::measure(piece, RATE as u32);
     for word in &mut words {
-        word.start_ms += offset;
-        word.end_ms += offset;
+        let (start, end) = local::trim_silence(word.start_ms, word.end_ms, &levels);
+        word.start_ms = offset + start;
+        word.end_ms = offset + end;
     }
     words
 }
@@ -700,6 +692,7 @@ fn run_alignment(
     samples: &[i16],
     document: &Document,
     hints: &[String],
+    qwen: bool,
     stop: &AtomicBool,
     fraction: &AtomicU64,
 ) -> Result<Vec<listenook_core::Token>, Failure> {
@@ -710,23 +703,24 @@ fn run_alignment(
         let finished = finished.fetch_add(1, Ordering::Relaxed) + 1;
         fraction.store((finished as f64 / plan.windows.len() as f64).to_bits(), Ordering::Relaxed);
     };
-    let time = |session: &mut QwenCtx, index: usize| -> Vec<listenook_core::Token> {
+    let by_id: HashMap<_, _> = document.segments.iter().map(|s| (s.id.as_str(), s)).collect();
+    let time = |session: &mut QwenCtx, index: usize| {
         let window = &plan.windows[index];
         let from = (window.start_ms.max(0) as usize * RATE / 1000).min(samples.len());
         let to = (window.end_ms.max(0) as usize * RATE / 1000).clamp(from, samples.len());
-        let sentences: Vec<&listenook_core::Segment> =
-            window.segments.iter().filter_map(|s| document.segments.iter().find(|d| d.id == s.id)).collect();
+        let sentences: Vec<_> = window.segments.iter().filter_map(|s| by_id.get(s.id.as_str()).copied()).collect();
         let texts: Vec<&str> = sentences.iter().map(|sentence| sentence.text.as_str()).collect();
         let text = texts.join(" ");
         let words = timed_words(session, samples, from, to, &text, local::language_for(hints, &text));
-        sentences
-            .iter()
-            .zip(local::distribute(&words, &texts))
-            .filter(|(_, words)| !words.is_empty())
-            .flat_map(|(sentence, words)| local::word_tokens(sentence, &words))
-            .collect()
+        sentences.into_iter().zip(local::distribute(&words, &texts)).collect::<Vec<_>>()
     };
-    Ok(in_parallel(&aligner, plan.windows.len(), stop, &done, &|_| (), &time)?.into_iter().flatten().collect())
+    let aligned = in_parallel(&aligner, plan.windows.len(), stop, &done, &|_| (), &time)?;
+    let aligned = aligned.into_iter().flatten();
+    if qwen {
+        let words = aligned.map(|(s, words)| (s.id.as_str(), words)).collect();
+        return Ok(local::qwen_tokens(document, words, duration_ms(samples)));
+    }
+    Ok(aligned.flat_map(|(s, words)| local::word_tokens(s, &words)).collect())
 }
 
 /// Transcribes `job` from its `samples` on this device, with the `large` Qwen3 model when it is
@@ -814,6 +808,10 @@ pub(crate) async fn align(
         Arc::make_mut(&mut document).segments.retain(|sentence| local::may_be_said_in(&sentence.text, &hints));
     }
     let other_language = total - document.segments.len();
+    let qwen = job.transcript_acquisition_mode == TranscriptAcquisitionMode::Qwen3Local;
+    if qwen {
+        local::repair_qwen_bounds(&mut Arc::make_mut(&mut document).segments, duration_ms(&samples));
+    }
     let plan = local::plan(&document);
     if plan.windows.is_empty() {
         return unavailable(if other_language == total {
@@ -827,7 +825,7 @@ pub(crate) async fn align(
     let id = job.id.clone();
     let automatic = hints.len() != 1;
     let result =
-        engine(progress, move |stop, fraction| run_alignment(&samples, &document, &hints, stop, fraction)).await;
+        engine(progress, move |stop, fraction| run_alignment(&samples, &document, &hints, qwen, stop, fraction)).await;
     let (tokens, failure) = match result {
         Ok(tokens) => (tokens, None),
         Err(error) => {
@@ -857,4 +855,49 @@ pub(crate) async fn align(
         record["warning_code"] = json!(warning);
     }
     (record, if aligned > 0 { tokens } else { Vec::new() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires LISTENOOK_DATA_DIR with a local Qwen job, its audio and aligner"]
+    fn real_qwen_timing_preserves_the_transcript() {
+        let root = PathBuf::from(std::env::var_os("LISTENOOK_DATA_DIR").expect("fixture folder"));
+        let job = persist::load_jobs(&root)
+            .into_iter()
+            .find(|j| j.transcript_acquisition_mode == TranscriptAcquisitionMode::Qwen3Local && j.has_transcript())
+            .expect("completed Qwen transcript");
+        let audio = super::super::audio::decode(Path::new(&job.source_path), RATE as u32).expect("audio");
+        let original = job.document().unwrap();
+        let mut doc = (*original).clone();
+        local::repair_qwen_bounds(&mut doc.segments, duration_ms(&audio));
+        let aligned = run_alignment(
+            &audio,
+            &doc,
+            &job.options.language_hints,
+            true,
+            &AtomicBool::new(false),
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(!aligned.is_empty());
+        let mut result = (*original).clone();
+        local::take_aligned(&mut result, aligned, true);
+        assert_eq!(result.segments.len(), original.segments.len());
+        for (s, before) in result.segments.iter().zip(&original.segments) {
+            let mut expected = before.clone();
+            expected.start_ms = s.start_ms;
+            expected.end_ms = s.end_ms;
+            assert_eq!(s, &expected);
+            let words = result.tokens.iter().filter(|w| w.segment_id.as_ref() == Some(&s.id));
+            let mut last = s.start_ms;
+            for word in words {
+                assert!(last <= word.start_ms && word.start_ms < word.end_ms && word.end_ms <= s.end_ms);
+                last = word.end_ms;
+            }
+        }
+        eprintln!("Verified {} sentences and {} tokens", result.segments.len(), result.tokens.len());
+    }
 }

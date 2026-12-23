@@ -1,6 +1,7 @@
 use serde_json::Value;
 
 use crate::models::{Document, Segment, Speaker, Token, now_iso};
+use crate::playback::{FRAME_MS, Loudness};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelFile {
@@ -364,41 +365,79 @@ pub fn distribute(words: &[Word], texts: &[&str]) -> Vec<Vec<Word>> {
     out
 }
 
-pub fn word_tokens(segment: &Segment, words: &[Word]) -> Vec<Token> {
-    let mut times: Vec<(i64, i64)> = words
-        .iter()
-        .map(|word| {
-            let start = word.start_ms.clamp(segment.start_ms, segment.end_ms);
-            (start, word.end_ms.clamp(start, segment.end_ms))
-        })
-        .collect();
-    for index in 1..times.len() {
-        times[index].0 = times[index].0.max(times[index - 1].0);
-        times[index].1 = times[index].1.max(times[index].0);
+fn word_token(segment: &Segment, text: String, start_ms: i64, end_ms: i64) -> Token {
+    Token {
+        text,
+        start_ms,
+        end_ms,
+        segment_id: Some(segment.id.clone()),
+        speaker: segment.speaker.clone(),
+        language: segment.language.clone(),
+        ..Token::default()
     }
-    stabilize(&mut times, segment.end_ms);
-    times
-        .iter()
-        .zip(words)
-        .map(|((start, end), word)| Token {
-            text: word.text.clone(),
-            start_ms: *start,
-            end_ms: *end,
-            segment_id: Some(segment.id.clone()),
-            speaker: segment.speaker.clone(),
-            language: segment.language.clone(),
-            ..Token::default()
-        })
-        .collect()
 }
 
-/// Puts `aligned` words in `document` for the sentences they time, and keeps the words each
-/// other sentence had (as subtitles' words, timed from their cues, where alignment failed).
-pub fn take_aligned(document: &mut Document, aligned: Vec<Token>) {
-    let timed: std::collections::HashSet<String> = aligned.iter().filter_map(|t| t.segment_id.clone()).collect();
-    document.tokens.retain(|token| token.segment_id.as_ref().is_none_or(|id| !timed.contains(id)));
+pub fn word_tokens(segment: &Segment, words: &[Word]) -> Vec<Token> {
+    let mut times: Vec<_> = words.iter().map(|w| (w, w.start_ms, w.end_ms)).collect();
+    if !fit_word_times(&mut times, segment.start_ms, segment.end_ms) {
+        return Vec::new();
+    }
+    times.into_iter().map(|(word, start, end)| word_token(segment, word.text.clone(), start, end)).collect()
+}
+
+/// Once a Qwen transcript has been aligned, its sentence boundaries follow the words.
+/// For authored subtitles and other providers the original cues remain authoritative.
+pub fn take_aligned(document: &mut Document, aligned: Vec<Token>, qwen: bool) {
+    let mut bounds = std::collections::HashMap::new();
+    for token in &aligned {
+        if let Some(id) = token.segment_id.as_deref() {
+            let span = bounds.entry(id).or_insert((token.start_ms, token.end_ms));
+            span.0 = span.0.min(token.start_ms);
+            span.1 = span.1.max(token.end_ms);
+        }
+    }
+    if qwen {
+        for segment in &mut document.segments {
+            if let Some(&range) = bounds.get(segment.id.as_str()) {
+                (segment.start_ms, segment.end_ms) = range;
+            }
+        }
+    }
+    document.tokens.retain(|token| token.segment_id.as_deref().is_none_or(|id| !bounds.contains_key(id)));
     document.tokens.extend(aligned);
     document.tokens.sort_by_key(|token| token.start_ms);
+}
+
+/// Fit consecutive aligned sentences together so an inaccurate old cue cannot
+/// clip a new onset. A skipped sentence limits the available space on either side.
+pub fn qwen_tokens(
+    document: &Document,
+    mut by_id: std::collections::HashMap<&str, Vec<Word>>,
+    duration_ms: i64,
+) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    let mut run = Vec::new();
+    let mut floor = 0;
+    for segment in &document.segments {
+        if let Some(words) = by_id.remove(segment.id.as_str()).filter(|words| !words.is_empty()) {
+            for word in words {
+                run.push(((segment, word.text), word.start_ms, word.end_ms));
+            }
+        } else {
+            append_qwen_run(&mut tokens, &mut run, floor, segment.start_ms.min(duration_ms));
+            floor = floor.max(segment.end_ms);
+        }
+    }
+    append_qwen_run(&mut tokens, &mut run, floor, duration_ms);
+    tokens
+}
+
+fn append_qwen_run(tokens: &mut Vec<Token>, run: &mut Vec<((&Segment, String), i64, i64)>, start: i64, end: i64) {
+    if fit_word_times(run, start, end) {
+        tokens.extend(run.drain(..).map(|((segment, text), start, end)| word_token(segment, text, start, end)));
+    } else {
+        run.clear();
+    }
 }
 
 pub fn timed_sentences(text: &str, words: &[Word], end_ms: i64, first_index: usize) -> (Vec<Segment>, Vec<Token>) {
@@ -418,16 +457,27 @@ pub fn timed_sentences(text: &str, words: &[Word], end_ms: i64, first_index: usi
             waiting.clear();
         }
     }
+    // A model can assign the same timestamp to two sentence starts. Share the
+    // available interval instead of emitting overlapping one-millisecond cues.
+    if pieces.is_empty() || end_ms <= 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut starts: Vec<_> = pieces.iter().map(|(_, words)| words[0].start_ms).collect();
+    let floor = starts[0].clamp(0, end_ms);
+    if end_ms - floor < starts.len() as i64 {
+        return (Vec::new(), Vec::new());
+    }
+    fit_starts(&mut starts, floor, end_ms);
     let (mut segments, mut tokens) = (Vec::new(), Vec::new());
     for (index, (text, words)) in pieces.iter().enumerate() {
-        let start = words[0].start_ms;
-        let next = pieces.get(index + 1).map_or(end_ms, |(_, words)| words[0].start_ms);
-        let last = words[words.len() - 1].end_ms;
-        let end = if last > words[words.len() - 1].start_ms { last } else { next.min(last + 600) };
+        let start = starts[index];
+        let next = starts.get(index + 1).copied().unwrap_or(end_ms);
+        let last = &words[words.len() - 1];
+        let end = if last.end_ms > last.start_ms { last.end_ms } else { last.start_ms.saturating_add(600) };
         let segment = Segment {
             id: format!("qwen3-{}", first_index + segments.len()),
             start_ms: start,
-            end_ms: end.max(start + 1).min(next.max(start + 1)),
+            end_ms: sentence_end(start, end, next, words.len()),
             text: text.clone(),
             ..Segment::default()
         };
@@ -567,29 +617,82 @@ pub fn plan(document: &Document) -> AlignmentPlan {
     plan
 }
 
-pub fn stabilize(tokens: &mut [(i64, i64)], segment_end: i64) {
-    let count = tokens.len();
-    for index in 1..count {
-        let (previous, current) = (tokens[index - 1], tokens[index]);
-        let mut start = if previous.1 < current.0 {
-            (previous.1 + current.0) / 2
-        } else if current.0 <= previous.0 || current.0 == current.1 {
-            ((previous.0 + previous.1) / 2 + (current.0 + current.1) / 2) / 2
-        } else {
-            current.0
-        };
-        let earliest = previous.0 + MIN_TOKEN_MS;
-        start = start.max(earliest);
-        let latest = segment_end - (count - index) as i64 * MIN_TOKEN_MS;
-        if latest >= earliest && start > latest {
-            start = latest;
+/// A collapsed ASR sentence may use free time before its neighbour, never the neighbour's audio.
+fn sentence_end(start: i64, end: i64, next: i64, count: usize) -> i64 {
+    end.max(start.saturating_add(count as i64 * MIN_TOKEN_MS)).min(next)
+}
+
+/// Give previously collapsed Qwen sentences space only in the unoccupied interval
+/// before the next sentence. Authored subtitle cue boundaries stay authoritative.
+pub fn repair_qwen_bounds(segments: &mut [Segment], duration_ms: i64) {
+    for i in 0..segments.len() {
+        let limit = segments.get(i + 1).map_or(duration_ms, |s| s.start_ms.min(duration_ms));
+        let s = &mut segments[i];
+        if s.end_ms <= limit && limit > s.start_ms {
+            s.end_ms = sentence_end(s.start_ms, s.end_ms, limit, units(&s.text).len().max(1));
         }
-        tokens[index] = (start, current.1.max(start));
     }
-    for index in 0..count {
-        let end = if index + 1 < count { tokens[index + 1].0 } else { tokens[index].1.max(segment_end) };
-        tokens[index].1 = end.max(tokens[index].0);
+}
+
+/// Reserve space for every remaining start, even in a cue too short for 40 ms each.
+fn fit_starts(starts: &mut [i64], start: i64, end: i64) -> i64 {
+    let count = starts.len() as i64;
+    let step = MIN_TOKEN_MS.min(end.saturating_sub(start) / count);
+    let mut earliest = start;
+    for (i, onset) in starts.iter_mut().enumerate() {
+        let latest = end - (count - i as i64) * step;
+        *onset = (*onset).clamp(earliest, latest);
+        earliest = *onset + step;
     }
+    step
+}
+
+/// Make room for tied or inverted words without moving valid boundaries into pauses.
+/// Return false when the sentence only has room for sentence-level timing.
+pub fn fit_word_times<S>(times: &mut [(S, i64, i64)], start: i64, end: i64) -> bool {
+    if times.is_empty() || end.saturating_sub(start) < times.len() as i64 {
+        return false;
+    }
+    if times[0].1 >= start
+        && times.last().is_some_and(|t| t.2 <= end)
+        && times.iter().all(|(_, onset, stop)| onset < stop)
+        && times.windows(2).all(|pair| pair[0].2 <= pair[1].1)
+    {
+        return true;
+    }
+    let mut starts: Vec<_> = times.iter().map(|t| t.1).collect();
+    let step = fit_starts(&mut starts, start, end);
+    starts.push(end);
+    for ((_, onset, stop), pair) in times.iter_mut().zip(starts.windows(2)) {
+        *onset = pair[0];
+        *stop = if *stop <= *onset { *onset + step } else { (*stop).min(pair[1]) };
+    }
+    true
+}
+
+/// Older transcripts stretched neighbouring words across a pause. Only trim quiet edges
+/// when at least 120 ms of near silence is followed or preceded by sound in this word.
+pub fn trim_silence(start: i64, end: i64, loudness: &Loudness) -> (i64, i64) {
+    const QUIET: u8 = 20;
+    const PAUSE_MS: i64 = 120;
+    if start < 0 || end.saturating_sub(start) < PAUSE_MS {
+        return (start, end);
+    }
+    let first = start / FRAME_MS;
+    let last = (end - 1) / FRAME_MS;
+    let Some(frames) = loudness.frames().get(first as usize..=last as usize) else {
+        return (start, end);
+    };
+    let audible = |level: &u8| *level > QUIET;
+    let Some(left) = frames.iter().position(audible) else {
+        return (start, end);
+    };
+    let right = frames.iter().rposition(audible).unwrap_or(left);
+    let from = (first + left as i64) * FRAME_MS;
+    let to = (first + right as i64 + 1) * FRAME_MS;
+    let onset = if from - start >= PAUSE_MS { from } else { start };
+    let stop = if end - to >= PAUSE_MS { to } else { end };
+    (onset, stop)
 }
 
 pub fn spans(text: &str, units: &[(String, i64, i64)]) -> Option<Vec<(String, i64, i64)>> {
@@ -701,8 +804,12 @@ pub fn retimed(text: &str, pieces: &[(String, i64, i64)]) -> Option<Vec<(String,
     Some(out)
 }
 
-pub fn word_at(words: &[(String, i64, i64)], position_ms: i64) -> Option<usize> {
+pub fn last_started<S>(words: &[(S, i64, i64)], position_ms: i64) -> Option<usize> {
     words.partition_point(|(_, start, _)| *start <= position_ms).checked_sub(1)
+}
+
+pub fn word_at<S>(words: &[(S, i64, i64)], position_ms: i64) -> Option<usize> {
+    last_started(words, position_ms).filter(|&i| position_ms < words[i].2)
 }
 
 pub fn lead_and_word(text: &str) -> (&str, &str) {
@@ -893,16 +1000,75 @@ mod tests {
     }
 
     #[test]
-    fn the_word_being_said_is_the_last_that_started() {
+    fn a_pause_keeps_the_caption_line_but_clears_the_word() {
         let word = |start| (String::new(), start, start + 50);
         let words = [word(100), word(300), word(300), word(900)];
         assert_eq!(word_at(&words, 50), None, "nothing is said yet");
         assert_eq!(word_at(&words, 100), Some(0));
-        assert_eq!(word_at(&words, 250), Some(0), "marked through the pause after it");
+        assert_eq!(word_at(&words, 150), None);
+        assert_eq!(word_at(&words, 250), None);
+        assert_eq!(last_started(&words, 250), Some(0));
         assert_eq!(word_at(&words, 300), Some(2));
-        assert_eq!(word_at(&words, 5000), Some(3));
+        assert_eq!(word_at(&words, 5000), None);
         assert_eq!(lead_and_word(" \u{201c}Hello,"), (" \u{201c}", "Hello,"));
         assert_eq!(lead_and_word(" — "), (" — ", ""));
+    }
+
+    #[test]
+    fn a_pause_belongs_to_neither_word_even_when_aligning_again() {
+        let segment = Segment { start_ms: 100, end_ms: 2400, ..Segment::default() };
+        let words = [word("Да", 200, 600), word("понятно", 1800, 2200)];
+        let tokens = word_tokens(&segment, &words);
+        assert_eq!((tokens[0].start_ms, tokens[0].end_ms), (200, 600));
+        assert_eq!((tokens[1].start_ms, tokens[1].end_ms), (1800, 2200));
+    }
+
+    #[test]
+    fn crowded_words_stay_inside_their_cue_or_keep_sentence_only_timing() {
+        let mut segment = Segment { start_ms: 100, end_ms: 150, ..Segment::default() };
+        let words = [word("a", 148, 160), word("b", 148, 148), word("c", 140, 140)];
+        let tokens = word_tokens(&segment, &words);
+        assert_eq!(tokens.len(), 3);
+        assert!(tokens.iter().all(|t| 100 <= t.start_ms && t.start_ms < t.end_ms && t.end_ms <= 150));
+        assert!(tokens.windows(2).all(|w| w[0].end_ms <= w[1].start_ms));
+        segment.end_ms = 101;
+        assert!(word_tokens(&segment, &words).is_empty());
+    }
+
+    #[test]
+    fn old_words_cannot_spill_into_a_sentence_with_the_same_start() {
+        let mut spans = [("Ну", 100, 140), (" да", 140, 180)];
+        assert!(!fit_word_times(&mut spans, 100, 100));
+        assert!(!fit_word_times(&mut spans, 100, 101));
+        assert!(fit_word_times(&mut spans, 100, 150));
+        assert_eq!(spans, [("Ну", 100, 125), (" да", 125, 150)]);
+    }
+
+    #[test]
+    fn old_pauses_are_trimmed_only_where_the_audio_is_quiet() {
+        let mut frames = vec![110; 240];
+        frames[60..180].fill(0);
+        let levels = Loudness::from_frames(frames);
+        assert_eq!(trim_silence(200, 1200, &levels), (200, 600));
+        assert_eq!(trim_silence(1200, 2200, &levels), (1800, 2200));
+        assert_eq!(trim_silence(1750, 2000, &levels), (1750, 2000));
+        assert_eq!(trim_silence(100, 5000, &levels), (100, 5000));
+    }
+
+    #[test]
+    fn collapsed_sentences_use_only_available_space_and_keep_the_translation() {
+        let words = [word("Да", 100, 100), word("Нет", 100, 300)];
+        let (mut segments, tokens) = timed_sentences("Да. Нет.", &words, 300, 0);
+        assert_eq!(segments.len(), 2);
+        assert_eq!(tokens.len(), 2);
+        assert!(segments[0].end_ms <= segments[1].start_ms);
+        assert!(tokens.iter().all(|t| t.end_ms > t.start_ms));
+        segments[0].end_ms = 101;
+        segments[0].translated_text = Some("是".into());
+        repair_qwen_bounds(&mut segments, 300);
+        assert_eq!(segments[0].end_ms, 140);
+        assert_eq!(segments[0].translated_text.as_deref(), Some("是"));
+        assert_eq!(segments[1].start_ms, 140);
     }
 
     #[test]
@@ -935,6 +1101,49 @@ mod tests {
     }
 
     #[test]
+    fn realignment_can_move_qwen_words_across_an_old_sentence_boundary() {
+        let mut doc = document();
+        doc.segments.truncate(2);
+        doc.segments[1].translated_text = Some("朋友".into());
+        let words =
+            [("a", vec![word("Hello", 60, 300), word("there", 300, 680)]), ("b", vec![word("friend", 600, 1040)])];
+        let tokens = qwen_tokens(&doc, words.into(), 2200);
+        take_aligned(&mut doc, tokens, true);
+        assert_eq!(doc.tokens.len(), 3);
+        assert_eq!((doc.tokens[1].end_ms, doc.tokens[2].start_ms), (600, 600));
+        assert_eq!((doc.segments[0].start_ms, doc.segments[0].end_ms), (60, 600));
+        assert_eq!((doc.segments[1].start_ms, doc.segments[1].end_ms), (600, 1040));
+        assert_eq!(doc.segments[1].translated_text.as_deref(), Some("朋友"));
+        assert_eq!(doc.tokens[2].segment_id.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn a_missing_alignment_protects_the_original_sentence_and_its_words() {
+        let mut doc = document();
+        doc.segments.truncate(3);
+        let skipped = doc.segments[1].clone();
+        let original = word_token(&skipped, "friend".into(), 1150, 1900);
+        doc.tokens.push(original.clone());
+        let words = [("a", vec![word("Hello", 300, 1200)]), ("b", vec![]), ("c", vec![word("far", 1920, 2400)])];
+        let tokens = qwen_tokens(&doc, words.into(), 50_000);
+        take_aligned(&mut doc, tokens, true);
+        assert_eq!(doc.segments[1], skipped);
+        assert_eq!(doc.tokens[1], original);
+        assert_eq!(doc.tokens[0].end_ms, skipped.start_ms);
+        assert_eq!(doc.tokens[2].start_ms, skipped.end_ms);
+    }
+
+    #[test]
+    fn authored_cues_keep_their_boundaries_when_the_words_move() {
+        let mut doc = document();
+        let before = doc.segments.clone();
+        let tokens = word_tokens(&doc.segments[1], &[word("friend", 600, 1650)]);
+        take_aligned(&mut doc, tokens, false);
+        assert_eq!(doc.segments, before);
+        assert_eq!((doc.tokens[0].start_ms, doc.tokens[0].end_ms), (1100, 1650));
+    }
+
+    #[test]
     fn aligned_words_replace_only_the_sentences_they_time() {
         let word = |text: &str, start_ms, owner: &str| Token {
             text: text.into(),
@@ -947,7 +1156,7 @@ mod tests {
             tokens: vec![word("a", 0, "s1"), word("b", 500, "s2"), word("c", 900, "s2")],
             ..Document::default()
         };
-        take_aligned(&mut document, vec![word("A", 40, "s1")]);
+        take_aligned(&mut document, vec![word("A", 40, "s1")], false);
         let kept: Vec<(&str, i64)> = document.tokens.iter().map(|t| (t.text.as_str(), t.start_ms)).collect();
         assert_eq!(kept, [("A", 40), ("b", 500), ("c", 900)]);
     }

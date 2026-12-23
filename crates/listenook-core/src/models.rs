@@ -328,6 +328,33 @@ impl Document {
         }))
     }
 
+    // A dip in volume can fall inside a short word. If a sentence has a timed
+    // word at its edge, keep that word in the sentence during playback and seeks.
+    fn word_at_edge(&self, segment: &Segment, position_ms: i64) -> bool {
+        let after = self.tokens.partition_point(|word| word.start_ms <= position_ms);
+        self.tokens[..after].last().is_some_and(|word| {
+            word.segment_id.as_deref() == Some(&segment.id)
+                && word.end_ms > position_ms
+                && word.translation_status.as_deref() != Some("translation")
+        })
+    }
+
+    fn pause_at_boundary(&self, mut pause: i64, next: usize) -> i64 {
+        if let Some(before) = next.checked_sub(1).and_then(|i| self.segments.get(i))
+            && pause < before.end_ms
+            && self.word_at_edge(before, before.end_ms - 1)
+        {
+            pause = before.end_ms;
+        }
+        if let Some(after) = self.segments.get(next)
+            && pause > after.start_ms
+            && self.word_at_edge(after, after.start_ms)
+        {
+            pause = after.start_ms;
+        }
+        pause
+    }
+
     /// The pause where sentence `index` hands over to the next one. Sentences
     /// closer than [`PAUSE_REACH_MS`] share one; further apart, each looks on
     /// its own side of the middle.
@@ -339,7 +366,9 @@ impl Document {
             Some(next) => (end + PAUSE_REACH_MS).min((end + next.start_ms) / 2),
             None => end + PAUSE_REACH_MS,
         };
-        loudness.pause_between(end - PAUSE_BEFORE_END_MS, to, next_ms)
+        loudness
+            .pause_between(end - PAUSE_BEFORE_END_MS, to, next_ms)
+            .map(|pause| self.pause_at_boundary(pause, index + 1))
     }
 
     fn pause_before(&self, index: usize, loudness: &Loudness) -> Option<i64> {
@@ -349,7 +378,9 @@ impl Document {
             Some(before) => (start - PAUSE_REACH_MS).max((before.end_ms + start) / 2),
             None => start - PAUSE_REACH_MS,
         };
-        loudness.pause_between(from.max(0), start + PAUSE_INTO_NEXT_MS, start)
+        loudness
+            .pause_between(from.max(0), start + PAUSE_INTO_NEXT_MS, start)
+            .map(|pause| self.pause_at_boundary(pause, index))
     }
 
     /// The first sentence at or after `index` that is not skipped.
@@ -1398,6 +1429,27 @@ mod tests {
         assert_eq!(document.segment_heard_at(11_000, None), None, "and past the last");
         let untimed = Document { segments: vec![segment(0, 0)], ..Default::default() };
         assert_eq!(untimed.segment_heard_at(60_000, None), Some(0), "no end to let go at");
+    }
+
+    #[test]
+    fn a_dip_inside_a_timed_word_cannot_cut_it_out_of_playback() {
+        let segment = |id: &str, start_ms, end_ms| Segment { id: id.into(), start_ms, end_ms, ..Default::default() };
+        let word =
+            |id: &str, start_ms, end_ms| Token { segment_id: Some(id.into()), start_ms, end_ms, ..Default::default() };
+        let doc = Document {
+            segments: vec![segment("a", 0, 1000), segment("b", 1000, 2000)],
+            tokens: vec![word("a", 920, 1000), word("b", 1000, 1080), word("b", 1080, 2000)],
+            ..Default::default()
+        };
+        for dip in [98, 110] {
+            let mut levels = vec![150; 250];
+            levels[dip] = 0;
+            let loudness = Loudness::from_frames(levels);
+            assert_eq!(doc.play_end(0, Some(&loudness)), Some(1000));
+            assert_eq!(doc.play_start(1, Some(&loudness)), Some(1000));
+            assert_eq!(doc.segment_heard_at(995, Some(&loudness)), Some(0));
+            assert_eq!(doc.segment_heard_at(1020, Some(&loudness)), Some(1));
+        }
     }
 
     #[test]
